@@ -128,9 +128,9 @@ public class FireCompleteContractTest extends BaseTest {
         OperableTrigger t = oneShot("t", job);
         storeJobAndTriggers(job, t);
         List<OperableTrigger> acquired = jobStore.acquireNextTriggers(System.currentTimeMillis() + 120_000, 10, 0);
-        jobStore.triggersFired(acquired);
+        OperableTrigger fired = jobStore.triggersFired(acquired).get(0).getTriggerFiredBundle().getTrigger();
 
-        jobStore.triggeredJobComplete(acquired.get(0), job, Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
+        jobStore.triggeredJobComplete(fired, job, Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
 
         assertNull(jobStore.retrieveTrigger(t.getKey()));
         assertEquals("NONE", stateOf(t));
@@ -224,11 +224,11 @@ public class FireCompleteContractTest extends BaseTest {
         OperableTrigger t = oneShot("t", job);
         storeJobAndTriggers(job, t);
         List<OperableTrigger> acquired = jobStore.acquireNextTriggers(System.currentTimeMillis() + 120_000, 10, 0);
-        jobStore.triggersFired(acquired);
+        OperableTrigger fired = jobStore.triggersFired(acquired).get(0).getTriggerFiredBundle().getTrigger();
 
         // DELETE_TRIGGER is what Quartz sends when the run finishes and the trigger will not fire again,
         // whether the job returned or threw
-        jobStore.triggeredJobComplete(acquired.get(0), job, Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
+        jobStore.triggeredJobComplete(fired, job, Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
 
         assertNull(jobStore.retrieveTrigger(t.getKey()));
         assertEquals("NONE", stateOf(t));

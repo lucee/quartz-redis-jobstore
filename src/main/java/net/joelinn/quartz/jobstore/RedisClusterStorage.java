@@ -11,7 +11,6 @@ import org.quartz.impl.matchers.StringMatcher;
 import org.quartz.spi.OperableTrigger;
 import org.quartz.spi.SchedulerSignaler;
 import org.quartz.spi.TriggerFiredBundle;
-import org.quartz.spi.TriggerFiredResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -154,11 +153,8 @@ public class RedisClusterStorage extends AbstractRedisStorage<JedisClusterComman
             jedis.hmset(triggerDataMapHashKey, getStringDataMap(trigger.getJobDataMap()));
         }
 
-        if (exists) {
-            // We're overwriting a previously stored instance of this trigger, so clear any existing trigger state.
-            unsetTriggerState(triggerHashKey, jedis);
-        }
-
+        // An existing state is not cleared here: setTriggerState() below replaces it, so a rejected write leaves
+        // the trigger in its old state instead of in none (LDEV-7233).
         Boolean triggerPausedResponse = jedis.sismember(redisSchema.pausedTriggerGroupsSet(), triggerGroupSetKey);
         Boolean jobPausedResponse = jedis.sismember(redisSchema.pausedJobGroupsSet(), redisSchema.jobGroupSetKey(trigger.getJobKey()));
 
@@ -172,6 +168,9 @@ public class RedisClusterStorage extends AbstractRedisStorage<JedisClusterComman
             }
         } else if (trigger.getNextFireTime() != null) {
             setTriggerState(RedisTriggerState.WAITING, (double) trigger.getNextFireTime().getTime(), triggerHashKey, jedis);
+        } else if (exists) {
+            // no next fire time: the trigger has no state
+            unsetTriggerState(triggerHashKey, jedis);
         }
     }
 
@@ -618,91 +617,75 @@ public class RedisClusterStorage extends AbstractRedisStorage<JedisClusterComman
         return resumedJobGroups;
     }
 
-    /**
-     * Inform the <code>JobStore</code> that the scheduler is now firing the
-     * given <code>Trigger</code> (executing its associated <code>Job</code>),
-     * that it had previously acquired (reserved).
-     *
-     * @param triggers a list of triggers
-     * @param jedis    a thread-safe Redis connection
-     * @return may return null if all the triggers or their calendars no longer exist, or
-     * if the trigger was not successfully put into the 'executing'
-     * state.  Preference is to return an empty list if none of the triggers
-     * could be fired.
-     */
     @Override
-    public List<TriggerFiredResult> triggersFired(List<OperableTrigger> triggers, JedisClusterCommandsWrapper jedis) throws JobPersistenceException, ClassNotFoundException {
-        List<TriggerFiredResult> results = new ArrayList<>();
-        for (OperableTrigger trigger : triggers) {
-            final String triggerHashKey = redisSchema.triggerHashKey(trigger.getKey());
-            logger.debug(String.format("Trigger %s fired.", triggerHashKey));
-            Boolean triggerExistsResponse = jedis.exists(triggerHashKey);
-            Double triggerAcquiredResponse = jedis.zscore(redisSchema.triggerStateKey(RedisTriggerState.ACQUIRED), triggerHashKey);
-            if (!triggerExistsResponse || triggerAcquiredResponse == null) {
-                // the trigger does not exist or the trigger is not acquired
-                if (!triggerExistsResponse) {
-                    logger.debug(String.format("Trigger %s does not exist.", triggerHashKey));
+    protected TriggerFiredBundle fireTrigger(OperableTrigger trigger, JedisClusterCommandsWrapper jedis) throws JobPersistenceException, ClassNotFoundException {
+        final String triggerHashKey = redisSchema.triggerHashKey(trigger.getKey());
+        logger.debug(String.format("Trigger %s fired.", triggerHashKey));
+        Boolean triggerExistsResponse = jedis.exists(triggerHashKey);
+        Double triggerAcquiredResponse = jedis.zscore(redisSchema.triggerStateKey(RedisTriggerState.ACQUIRED), triggerHashKey);
+        if (!triggerExistsResponse || triggerAcquiredResponse == null) {
+            // the trigger does not exist or the trigger is not acquired
+            if (!triggerExistsResponse) {
+                logger.debug(String.format("Trigger %s does not exist.", triggerHashKey));
+            } else {
+                logger.debug(String.format("Trigger %s was not acquired.", triggerHashKey));
+            }
+            return null;
+        }
+        Calendar calendar = null;
+        final String calendarName = trigger.getCalendarName();
+        if (calendarName != null) {
+            calendar = retrieveCalendar(calendarName, jedis);
+            if (calendar == null) {
+                return null;
+            }
+        }
+
+        final Date previousFireTime = trigger.getPreviousFireTime();
+        trigger.triggered(calendar);
+
+        JobDetail job = retrieveJob(trigger.getJobKey(), jedis);
+        TriggerFiredBundle triggerFiredBundle = new TriggerFiredBundle(job, trigger, calendar, false, new Date(), previousFireTime, previousFireTime, trigger.getNextFireTime());
+
+        // handling jobs for which concurrent execution is disallowed
+        if (isJobConcurrentExecutionDisallowed(job.getJobClass())) {
+            final String jobHashKey = redisSchema.jobHashKey(trigger.getJobKey());
+            final String jobTriggerSetKey = redisSchema.jobTriggersSetKey(job.getKey());
+            for (String nonConcurrentTriggerHashKey : jedis.smembers(jobTriggerSetKey)) {
+                Double score = jedis.zscore(redisSchema.triggerStateKey(RedisTriggerState.WAITING), nonConcurrentTriggerHashKey);
+                if (score != null) {
+                    setTriggerState(RedisTriggerState.BLOCKED, score, nonConcurrentTriggerHashKey, jedis);
+                    // setting trigger state removes locks, so re-lock
+                    lockTrigger(redisSchema.triggerKey(nonConcurrentTriggerHashKey), jedis);
                 } else {
-                    logger.debug(String.format("Trigger %s was not acquired.", triggerHashKey));
-                }
-                continue;
-            }
-            Calendar calendar = null;
-            final String calendarName = trigger.getCalendarName();
-            if (calendarName != null) {
-                calendar = retrieveCalendar(calendarName, jedis);
-                if (calendar == null) {
-                    continue;
-                }
-            }
-
-            final Date previousFireTime = trigger.getPreviousFireTime();
-            trigger.triggered(calendar);
-
-            JobDetail job = retrieveJob(trigger.getJobKey(), jedis);
-            TriggerFiredBundle triggerFiredBundle = new TriggerFiredBundle(job, trigger, calendar, false, new Date(), previousFireTime, previousFireTime, trigger.getNextFireTime());
-
-            // handling jobs for which concurrent execution is disallowed
-            if (isJobConcurrentExecutionDisallowed(job.getJobClass())) {
-                final String jobHashKey = redisSchema.jobHashKey(trigger.getJobKey());
-                final String jobTriggerSetKey = redisSchema.jobTriggersSetKey(job.getKey());
-                for (String nonConcurrentTriggerHashKey : jedis.smembers(jobTriggerSetKey)) {
-                    Double score = jedis.zscore(redisSchema.triggerStateKey(RedisTriggerState.WAITING), nonConcurrentTriggerHashKey);
+                    score = jedis.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED), nonConcurrentTriggerHashKey);
                     if (score != null) {
-                        setTriggerState(RedisTriggerState.BLOCKED, score, nonConcurrentTriggerHashKey, jedis);
+                        setTriggerState(RedisTriggerState.PAUSED_BLOCKED, score, nonConcurrentTriggerHashKey, jedis);
                         // setting trigger state removes locks, so re-lock
                         lockTrigger(redisSchema.triggerKey(nonConcurrentTriggerHashKey), jedis);
-                    } else {
-                        score = jedis.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED), nonConcurrentTriggerHashKey);
-                        if (score != null) {
-                            setTriggerState(RedisTriggerState.PAUSED_BLOCKED, score, nonConcurrentTriggerHashKey, jedis);
-                            // setting trigger state removes locks, so re-lock
-                            lockTrigger(redisSchema.triggerKey(nonConcurrentTriggerHashKey), jedis);
-                        }
                     }
                 }
-                jedis.set(redisSchema.jobBlockedKey(job.getKey()), schedulerInstanceId);
-                jedis.sadd(redisSchema.blockedJobsSet(), jobHashKey);
             }
-
-            // release the fired trigger
-            if (trigger.getNextFireTime() != null) {
-                final long nextFireTime = trigger.getNextFireTime().getTime();
-                jedis.hset(triggerHashKey, TRIGGER_NEXT_FIRE_TIME, Long.toString(nextFireTime));
-                logger.debug(String.format("Releasing trigger %s with next fire time %s. Setting state to WAITING.", triggerHashKey, nextFireTime));
-                setTriggerState(RedisTriggerState.WAITING, (double) nextFireTime, triggerHashKey, jedis);
-            } else {
-                jedis.hset(triggerHashKey, TRIGGER_NEXT_FIRE_TIME, "");
-                unsetTriggerState(triggerHashKey, jedis);
-            }
-            jedis.hset(triggerHashKey, TRIGGER_PREVIOUS_FIRE_TIME, Long.toString(System.currentTimeMillis()));
-            if (trigger instanceof SimpleTrigger) {
-                jedis.hset(triggerHashKey, TRIGGER_TIMES_TRIGGERED, Integer.toString(((SimpleTrigger) trigger).getTimesTriggered()));
-            }
-
-            results.add(new TriggerFiredResult(triggerFiredBundle));
+            jedis.set(redisSchema.jobBlockedKey(job.getKey()), schedulerInstanceId);
+            jedis.sadd(redisSchema.blockedJobsSet(), jobHashKey);
         }
-        return results;
+
+        // release the fired trigger
+        if (trigger.getNextFireTime() != null) {
+            final long nextFireTime = trigger.getNextFireTime().getTime();
+            jedis.hset(triggerHashKey, TRIGGER_NEXT_FIRE_TIME, Long.toString(nextFireTime));
+            logger.debug(String.format("Releasing trigger %s with next fire time %s. Setting state to WAITING.", triggerHashKey, nextFireTime));
+            setTriggerState(RedisTriggerState.WAITING, (double) nextFireTime, triggerHashKey, jedis);
+        } else {
+            jedis.hset(triggerHashKey, TRIGGER_NEXT_FIRE_TIME, "");
+            unsetTriggerState(triggerHashKey, jedis);
+        }
+        jedis.hset(triggerHashKey, TRIGGER_PREVIOUS_FIRE_TIME, Long.toString(System.currentTimeMillis()));
+        if (trigger instanceof SimpleTrigger) {
+            jedis.hset(triggerHashKey, TRIGGER_TIMES_TRIGGERED, Integer.toString(((SimpleTrigger) trigger).getTimesTriggered()));
+        }
+
+        return triggerFiredBundle;
     }
 
     /**

@@ -1,5 +1,7 @@
 package net.joelinn.quartz.jobstore;
 
+import java.util.function.BiConsumer;
+
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import net.joelinn.quartz.jobstore.jedis.JedisClusterCommandsWrapper;
@@ -35,6 +37,8 @@ public class RedisJobStore implements JobStore {
     private Pool<Jedis> jedisPool;
 
     private JedisClusterCommandsWrapper jedisCluster;
+
+    private volatile SchedulerSignaler signaler;
 
     /**
      * Redis lock timeout in milliseconds
@@ -190,6 +194,7 @@ public class RedisJobStore implements JobStore {
      */
     @Override
     public void initialize(ClassLoadHelper loadHelper, SchedulerSignaler signaler) throws SchedulerConfigException {
+        this.signaler = signaler;
         final RedisJobStoreSchema redisSchema = new RedisJobStoreSchema(keyPrefix, keyDelimiter);
 
         ObjectMapper mapper = new ObjectMapper()
@@ -294,7 +299,7 @@ public class RedisJobStore implements JobStore {
                     jedis = getResource();
                     storage.heartbeat(jedis);
                 } catch (Throwable t) {
-                    logger.warn("Could not register the scheduler as alive: " + t.getMessage());
+                    reportError("Could not register the scheduler as alive: " + t.getMessage(), t);
                 } finally {
                     if (jedis instanceof Jedis) {
                         ((Jedis) jedis).close();
@@ -1169,7 +1174,7 @@ public class RedisJobStore implements JobStore {
      */
     @Override
     public List<OperableTrigger> acquireNextTriggers(final long noLaterThan, final int maxCount, final long timeWindow) throws JobPersistenceException {
-        return doWithLock(new LockCallback<List<OperableTrigger>>() {
+        return doBatchWithLock(new LockCallback<List<OperableTrigger>>() {
             @Override
             public List<OperableTrigger> doWithLock(JedisCommands jedis) throws JobPersistenceException {
                 try {
@@ -1199,7 +1204,7 @@ public class RedisJobStore implements JobStore {
                 }
             }, "Could not release acquired trigger.");
         } catch (JobPersistenceException e) {
-            logger.error("Could not release acquired trigger.", e);
+            reportError("Could not release acquired trigger.", e);
         }
     }
 
@@ -1216,7 +1221,7 @@ public class RedisJobStore implements JobStore {
      */
     @Override
     public List<TriggerFiredResult> triggersFired(final List<OperableTrigger> triggers) throws JobPersistenceException {
-        return doWithLock(new LockCallback<List<TriggerFiredResult>>() {
+        return doBatchWithLock(new LockCallback<List<TriggerFiredResult>>() {
             @Override
             public List<TriggerFiredResult> doWithLock(JedisCommands jedis) throws JobPersistenceException {
                 try {
@@ -1249,16 +1254,50 @@ public class RedisJobStore implements JobStore {
                     try {
                         storage.triggeredJobComplete(trigger, jobDetail, triggerInstCode, jedis);
                     } catch (ClassNotFoundException e) {
-                        logger.error("Could not handle job completion.", e);
+                        reportError("Could not handle job completion.", e);
                     }
                     return null;
                 }
             });
         } catch (JobPersistenceException e) {
-            logger.error("Could not handle job completion.", e);
+            reportError("Could not handle job completion.", e);
         }
     }
 
+
+    /**
+     * Like doWithLock, and reports the errors which the storage collected for single triggers of a batch
+     * after the lock was released, so that a listener may use the scheduler. (LDEV-7233)
+     */
+    private <T> T doBatchWithLock(final LockCallback<T> callback, String errorMessage) throws JobPersistenceException {
+        final List<Runnable> reports = new ArrayList<>();
+        try {
+            return doWithLock(jedis -> {
+                storage.setErrorReporter((BiConsumer<String, Throwable>) (message, cause) -> reports.add(() -> reportError(message, cause)));
+                return callback.doWithLock(jedis);
+            }, errorMessage);
+        } finally {
+            reports.forEach(Runnable::run);
+        }
+    }
+
+    /**
+     * Reports an error which cannot be thrown to the caller: it is logged and passed on to the scheduler listeners
+     * (SchedulerListener.schedulerError), so it is seen also where SLF4J output is discarded (LDEV-7233).
+     */
+    private void reportError(String message, Throwable cause) {
+        logger.error(message, cause);
+        final SchedulerSignaler target = signaler;
+        if (target == null) {
+            return;
+        }
+        try {
+            target.notifySchedulerListenersError(message,
+                    cause instanceof SchedulerException ? (SchedulerException) cause : new SchedulerException(message, cause));
+        } catch (Throwable e) { // an escaping Error would stop the heartbeat task for good
+            logger.error("Could not notify the scheduler listeners.", e);
+        }
+    }
 
     /**
      * Perform Redis operations while possessing lock

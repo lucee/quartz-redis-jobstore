@@ -403,7 +403,7 @@ public class RestartRecoveryTest extends BaseTest {
 
             List<OperableTrigger> acquired = acquire(a);
             assertEquals(1, acquired.size());
-            a.triggersFired(acquired);
+            OperableTrigger fired = a.triggersFired(acquired).get(0).getTriggerFiredBundle().getTrigger();
             Thread.sleep(800); // A has not checked in, so B treats it as dead
 
             assertEquals(name + " was acquired again", -1, millisUntilTaken(b, trigger, 1500));
@@ -411,7 +411,7 @@ public class RestartRecoveryTest extends BaseTest {
             assertEquals("", jedis.hget(schema.triggerHashKey(trigger.getKey()), "nextFireTime"));
             assertEquals("1", jedis.hget(schema.triggerHashKey(trigger.getKey()), "timesTriggered"));
 
-            a.triggeredJobComplete(acquired.get(0), job, Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
+            a.triggeredJobComplete(fired, job, Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
             assertNull(a.retrieveTrigger(trigger.getKey()));
         }
     }
