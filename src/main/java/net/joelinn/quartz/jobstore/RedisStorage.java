@@ -17,6 +17,7 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.Pipeline;
 import redis.clients.jedis.Response;
 import redis.clients.jedis.Transaction;
+import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.params.SetParams;
 
 import java.util.*;
@@ -30,6 +31,26 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
 
     public RedisStorage(RedisJobStoreSchema redisSchema, ObjectMapper mapper, SchedulerSignaler signaler, String schedulerInstanceId, int lockTimeout) {
         super(redisSchema, mapper, signaler, schedulerInstanceId, lockTimeout);
+    }
+
+    /**
+     * Sends the pipelined commands and throws the first error reply. Pipeline.sync() drops error replies whose
+     * response is never read, so a write rejected by Redis (for example OOM at maxmemory) looked successful.
+     * Errors of commands inside MULTI ... EXEC are in the list EXEC returns. (LDEV-7233)
+     */
+    private static void syncChecked(Pipeline pipe) {
+        checkReplies(pipe.syncAndReturnAll());
+    }
+
+    private static void checkReplies(List<?> replies) {
+        for (Object reply : replies) {
+            if (reply instanceof JedisDataException) {
+                throw (JedisDataException) reply;
+            }
+            if (reply instanceof List) {
+                checkReplies((List<?>) reply);
+            }
+        }
     }
 
 
@@ -64,7 +85,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         Response<Set<String>> jobTriggerSetResponse = pipe.smembers(jobTriggerSetKey);
         pipe.del(jobTriggerSetKey);
         Response<Long> jobGroupSetSizeResponse = pipe.scard(jobGroupSetKey);
-        pipe.sync();
+        syncChecked(pipe);
         if(jobGroupSetSizeResponse.get() == 0){
             // The group now contains no jobs. Remove it from the set of all job groups.
             jedis.srem(redisSchema.jobGroupsSet(), jobGroupSetKey);
@@ -86,7 +107,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             // delete the trigger
             pipe.del(triggerHashKey);
         }
-        pipe.sync();
+        syncChecked(pipe);
 
         return delJobHashKeyResponse.get() == 1;
     }
@@ -120,7 +141,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         pipe.srem(triggerGroupSetKey, triggerHashKey);
         // remove the trigger from the associated job's trigger set
         pipe.srem(jobTriggerSetKey, triggerHashKey);
-        pipe.sync();
+        syncChecked(pipe);
 
         if(jedis.scard(triggerGroupSetKey) == 0){
             // The trigger group set is empty. Remove the trigger group from the set of trigger groups.
@@ -131,7 +152,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             pipe = jedis.pipelined();
             Response<Long> jobTriggerSetKeySizeResponse = pipe.scard(jobTriggerSetKey);
             Response<Boolean> jobExistsResponse = pipe.exists(jobHashKey);
-            pipe.sync();
+            syncChecked(pipe);
             if(jobTriggerSetKeySizeResponse.get() == 0 && jobExistsResponse.get()){
                 JobDetail job = retrieveJob(trigger.getJobKey(), jedis);
                 if(!job.isDurable()){
@@ -179,7 +200,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         pipe.sadd(redisSchema.jobsSet(), jobHashKey);
         pipe.sadd(redisSchema.jobGroupsSet(), jobGroupSetKey);
         pipe.sadd(jobGroupSetKey, jobHashKey);
-        pipe.sync();
+        syncChecked(pipe);
     }
 
     /**
@@ -221,14 +242,14 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             final String triggerDataMapHashKey = redisSchema.triggerDataMapHashKey(trigger.getKey());
             pipe.hmset(triggerDataMapHashKey, getStringDataMap(trigger.getJobDataMap()));
         }
-        pipe.sync();
+        syncChecked(pipe);
 
         // An existing state is not cleared here: setTriggerState() below replaces it in one atomic step, so a
         // rejected write leaves the trigger in its old state instead of in none (LDEV-7233).
         pipe = jedis.pipelined();
         Response<Boolean> triggerPausedResponse = pipe.sismember(redisSchema.pausedTriggerGroupsSet(), triggerGroupSetKey);
         Response<Boolean> jobPausedResponse = pipe.sismember(redisSchema.pausedJobGroupsSet(), redisSchema.jobGroupSetKey(trigger.getJobKey()));
-        pipe.sync();
+        syncChecked(pipe);
         final String jobHashKey = redisSchema.jobHashKey(trigger.getJobKey());
         final long nextFireTime = trigger.getNextFireTime() != null ? trigger.getNextFireTime().getTime() : -1;
         if (triggerPausedResponse.get() || jobPausedResponse.get()){
@@ -297,7 +318,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         }
         final Pipeline pipe = jedis.pipelined();
         final Response<Long> added = queueTriggerState(pipe, state, score, triggerHashKey, lock, null);
-        pipe.sync();
+        syncChecked(pipe);
         return added.get() == 1;
     }
 
@@ -332,7 +353,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         for (RedisTriggerState state : states) {
             stateMembers.add(statePipe.zrange(redisSchema.triggerStateKey(state), 0, -1));
         }
-        statePipe.sync();
+        syncChecked(statePipe);
         final Map<String, Trigger.TriggerState> stateByTrigger = new HashMap<>();
         for (int i = 0; i < states.length; i++) {
             for (String triggerHashKey : stateMembers.get(i).get()) {
@@ -356,7 +377,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                 hashes.add(pipe.hgetAll(triggerHashKey));
                 dataMaps.add(pipe.hgetAll(redisSchema.triggerDataMapHashKey(triggerKey)));
             }
-            pipe.sync();
+            syncChecked(pipe);
             for (int i = 0; i < chunk.size(); i++) {
                 final Map<String, String> triggerMap = hashes.get(i).get();
                 if (triggerMap == null || triggerMap.isEmpty()) {
@@ -384,7 +405,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                 hashes.add(pipe.hgetAll(redisSchema.jobHashKey(jobKey)));
                 dataMaps.add(pipe.hgetAll(redisSchema.jobDataMapHashKey(jobKey)));
             }
-            pipe.sync();
+            syncChecked(pipe);
             for (int i = 0; i < chunk.size(); i++) {
                 final Map<String, String> jobMap = hashes.get(i).get();
                 if (jobMap == null || jobMap.isEmpty()) {
@@ -412,7 +433,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         Pipeline pipe = jedis.pipelined();
         Response<Map<String, String>> first = pipe.hgetAll(firstKey);
         Response<Map<String, String>> second = pipe.hgetAll(secondKey);
-        pipe.sync();
+        syncChecked(pipe);
         List<Map<String, String>> result = new ArrayList<>(2);
         result.add(first.get());
         result.add(second.get());
@@ -427,7 +448,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         for (RedisTriggerState state : RedisTriggerState.values()) {
             responses.add(pipe.zrem(redisSchema.triggerStateKey(state), triggerHashKey));
         }
-        pipe.sync();
+        syncChecked(pipe);
         for (Response<Long> response : responses) {
             removed = response.get() == 1;
             if(removed){
@@ -464,7 +485,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         Pipeline pipe = jedis.pipelined();
         pipe.hmset(calendarHashKey, calendarMap);
         pipe.sadd(redisSchema.calendarsSet(), calendarHashKey);
-        pipe.sync();
+        syncChecked(pipe);
 
         if(updateTriggers){
             final String calendarTriggersSetKey = redisSchema.calendarTriggersSetKey(name);
@@ -497,7 +518,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         Pipeline pipe = jedis.pipelined();
         Response<Long> deleteResponse = pipe.del(calendarHashKey);
         pipe.srem(redisSchema.calendarsSet(), calendarHashKey);
-        pipe.sync();
+        syncChecked(pipe);
 
         return deleteResponse.get() == 1;
     }
@@ -528,7 +549,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                     jobGroups.add(pipe.smembers(jobGroupSetKey));
                 }
             }
-            pipe.sync();
+            syncChecked(pipe);
             for (Response<Set<String>> jobGroup : jobGroups) {
                 if(jobGroup.get() != null){
                     for (final String job : jobGroup.get()) {
@@ -566,7 +587,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                     triggerGroups.add(pipe.smembers(triggerGroupSetKey));
                 }
             }
-            pipe.sync();
+            syncChecked(pipe);
             for (Response<Set<String>> triggerGroup : triggerGroups) {
                 if(triggerGroup.get() != null){
                     for (final String trigger : triggerGroup.get()) {
@@ -592,7 +613,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         for (RedisTriggerState redisTriggerState : RedisTriggerState.values()) {
             scores.put(redisTriggerState, pipe.zscore(redisSchema.triggerStateKey(redisTriggerState), triggerHashKey));
         }
-        pipe.sync();
+        syncChecked(pipe);
         for (Map.Entry<RedisTriggerState, Response<Double>> entry : scores.entrySet()) {
             if(entry.getValue().get() != null){
                 return entry.getKey().getTriggerState();
@@ -615,7 +636,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         Response<Double> completedScore = pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.COMPLETED), triggerHashKey);
         Response<String> nextFireTimeResponse = pipe.hget(triggerHashKey, TRIGGER_NEXT_FIRE_TIME);
         Response<Double> blockedScore = pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.BLOCKED), triggerHashKey);
-        pipe.sync();
+        syncChecked(pipe);
 
         if(!exists.get()){
             return;
@@ -663,7 +684,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                     triggerGroups.put(triggerGroupSetKey, pipe.smembers(triggerGroupSetKey));
                 }
             }
-            pipe.sync();
+            syncChecked(pipe);
             for (final Map.Entry<String, Response<Set<String>>> entry : triggerGroups.entrySet()) {
                 if(jedis.sadd(redisSchema.pausedJobGroupsSet(), entry.getKey()) > 0){
                     // This trigger group was not paused. Pause it now.
@@ -705,7 +726,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                     jobGroups.put(jobGroupSetKey, pipe.smembers(jobGroupSetKey));
                 }
             }
-            pipe.sync();
+            syncChecked(pipe);
             for (final Map.Entry<String, Response<Set<String>>> entry : jobGroups.entrySet()) {
                 if(jedis.sadd(redisSchema.pausedJobGroupsSet(), entry.getKey()) > 0){
                     // This job group was not already paused. Pause it now.
@@ -731,7 +752,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         Response<Boolean> exists = pipe.sismember(redisSchema.triggersSet(), triggerHashKey);
         Response<Double> isPaused = pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED), triggerHashKey);
         Response<Double> isPausedBlocked = pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED_BLOCKED), triggerHashKey);
-        pipe.sync();
+        syncChecked(pipe);
 
         if(!exists.get()){
             // Trigger does not exist.  Nothing to do.
@@ -770,7 +791,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             Pipeline pipe = jedis.pipelined();
             pipe.srem(redisSchema.pausedJobGroupsSet(), triggerGroupSetKey);
             Response<Set<String>> triggerHashKeysResponse = pipe.smembers(triggerGroupSetKey);
-            pipe.sync();
+            syncChecked(pipe);
             for (String triggerHashKey : triggerHashKeysResponse.get()) {
                 OperableTrigger trigger = retrieveTrigger(redisSchema.triggerKey(triggerHashKey), jedis);
                 resumeTrigger(trigger.getKey(), jedis);
@@ -801,7 +822,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             Pipeline pipe = jedis.pipelined();
             Response<Long> unpauseResponse = pipe.srem(redisSchema.pausedJobGroupsSet(), jobGroupSetKey);
             Response<Set<String>> jobsResponse = pipe.smembers(jobGroupSetKey);
-            pipe.sync();
+            syncChecked(pipe);
             if(unpauseResponse.get() > 0){
                 resumedJobGroups.add(redisSchema.jobGroup(jobGroupSetKey));
             }
@@ -845,7 +866,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             Response<Map<String, String>> jobResponse = pipe.hgetAll(jobHashKey);
             Response<Map<String, String>> jobDataResponse = pipe.hgetAll(redisSchema.jobDataMapHashKey(jobKey));
             Response<Set<String>> jobTriggersResponse = pipe.smembers(redisSchema.jobTriggersSetKey(jobKey));
-            pipe.sync();
+            syncChecked(pipe);
             if(!triggerExistsResponse.get() || triggerAcquiredResponse.get() == null){
                 // the trigger does not exist or the trigger is not acquired
                 if(!triggerExistsResponse.get()){
@@ -885,7 +906,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                 logger.debug(String.format("Job %s of trigger %s does not exist.", jobHashKey, triggerHashKey));
                 pipe = jedis.pipelined();
                 queueTriggerState(pipe, nextFireDate != null ? RedisTriggerState.WAITING : null, nextFireTime, triggerHashKey, false, fireTimes);
-                pipe.sync();
+                syncChecked(pipe);
                 continue;
             }
             final TriggerFiredBundle triggerFiredBundle = new TriggerFiredBundle(job, trigger, calendar, false, new Date(), previousFireTime, previousFireTime, nextFireDate);
@@ -894,7 +915,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                 // next fire time, previous fire time and the state WAITING (or no state if there is no next fire time) in one step
                 pipe = jedis.pipelined();
                 queueTriggerState(pipe, nextFireDate != null ? RedisTriggerState.WAITING : null, nextFireTime, triggerHashKey, false, fireTimes);
-                pipe.sync();
+                syncChecked(pipe);
             }
             else {
                 // a job for which concurrent execution is disallowed: its triggers are blocked while it runs
@@ -911,7 +932,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                         paused.put(siblingHashKey, pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED), siblingHashKey));
                     }
                 }
-                pipe.sync();
+                syncChecked(pipe);
 
                 // and all changes in one request. The fired trigger goes from ACQUIRED straight to BLOCKED (before: via WAITING,
                 // where another scheduler could acquire it before it was blocked). A trigger with no further fire is
@@ -936,7 +957,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                 }
                 pipe.set(redisSchema.jobBlockedKey(job.getKey()), schedulerInstanceId);
                 pipe.sadd(redisSchema.blockedJobsSet(), jobHashKey);
-                pipe.sync();
+                syncChecked(pipe);
             }
 
             results.add(new TriggerFiredResult(triggerFiredBundle));
@@ -967,7 +988,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         final Response<Boolean> jobExists = readPipe.exists(jobHashKey);
         final Response<Boolean> triggerExistsResponse = readPipe.exists(triggerHashKey);
         final Response<Set<String>> jobTriggers = readPipe.smembers(redisSchema.jobTriggersSetKey(jobDetail.getKey()));
-        readPipe.sync();
+        syncChecked(readPipe);
         if(jobExists.get()) {
             // job was not deleted during execution
             final boolean disallowConcurrent = isJobConcurrentExecutionDisallowed(jobDetail.getJobClass());
@@ -980,7 +1001,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                     blocked.put(triggerOfJob, readPipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.BLOCKED), triggerOfJob));
                     pausedBlocked.put(triggerOfJob, readPipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED_BLOCKED), triggerOfJob));
                 }
-                readPipe.sync();
+                syncChecked(readPipe);
             }
             // all changes in one request
             final Pipeline pipe = jedis.pipelined();
@@ -1012,7 +1033,7 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
                 write = true;
             }
             if (write) {
-                pipe.sync();
+                syncChecked(pipe);
             }
             if (disallowConcurrent) {
                 signaler.signalSchedulingChange(0L);

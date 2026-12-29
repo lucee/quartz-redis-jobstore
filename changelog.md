@@ -4,6 +4,7 @@
   * Redis Cluster: the keys are in different slots and cannot be changed atomically, so the new state is added before the old one is removed.
   * Storing an existing trigger again (for example after a misfire) no longer clears its state beforehand.
 * Errors which cannot be thrown (releasing an acquired trigger, completing a job, heartbeat) are also passed to `SchedulerListener.schedulerError()`. A failed heartbeat is logged as error instead of warning.
+* Single node: a write rejected inside a pipeline or transaction now fails the operation. Before, `storeJob`, `storeTrigger`, `triggersFired`, `triggeredJobComplete` and others returned as if it had succeeded.
 
 ### 2.0.0.1 (Lucee fork)
 * Final release of 2.0.0.1-RC, same code.

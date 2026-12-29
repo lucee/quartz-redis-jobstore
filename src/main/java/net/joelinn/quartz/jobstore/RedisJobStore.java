@@ -1276,7 +1276,7 @@ public class RedisJobStore implements JobStore {
         try {
             target.notifySchedulerListenersError(message,
                     cause instanceof SchedulerException ? (SchedulerException) cause : new SchedulerException(message, cause));
-        } catch (RuntimeException e) {
+        } catch (Throwable e) { // an escaping Error would stop the heartbeat task for good
             logger.error("Could not notify the scheduler listeners.", e);
         }
     }
