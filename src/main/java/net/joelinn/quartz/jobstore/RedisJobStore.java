@@ -36,6 +36,8 @@ public class RedisJobStore implements JobStore {
 
     private JedisClusterCommandsWrapper jedisCluster;
 
+    private volatile SchedulerSignaler signaler;
+
     /**
      * Redis lock timeout in milliseconds
      */
@@ -190,6 +192,7 @@ public class RedisJobStore implements JobStore {
      */
     @Override
     public void initialize(ClassLoadHelper loadHelper, SchedulerSignaler signaler) throws SchedulerConfigException {
+        this.signaler = signaler;
         final RedisJobStoreSchema redisSchema = new RedisJobStoreSchema(keyPrefix, keyDelimiter);
 
         ObjectMapper mapper = new ObjectMapper()
@@ -294,7 +297,7 @@ public class RedisJobStore implements JobStore {
                     jedis = getResource();
                     storage.heartbeat(jedis);
                 } catch (Throwable t) {
-                    logger.warn("Could not register the scheduler as alive: " + t.getMessage());
+                    reportError("Could not register the scheduler as alive: " + t.getMessage(), t);
                 } finally {
                     if (jedis instanceof Jedis) {
                         ((Jedis) jedis).close();
@@ -1199,7 +1202,7 @@ public class RedisJobStore implements JobStore {
                 }
             }, "Could not release acquired trigger.");
         } catch (JobPersistenceException e) {
-            logger.error("Could not release acquired trigger.", e);
+            reportError("Could not release acquired trigger.", e);
         }
     }
 
@@ -1249,16 +1252,34 @@ public class RedisJobStore implements JobStore {
                     try {
                         storage.triggeredJobComplete(trigger, jobDetail, triggerInstCode, jedis);
                     } catch (ClassNotFoundException e) {
-                        logger.error("Could not handle job completion.", e);
+                        reportError("Could not handle job completion.", e);
                     }
                     return null;
                 }
             });
         } catch (JobPersistenceException e) {
-            logger.error("Could not handle job completion.", e);
+            reportError("Could not handle job completion.", e);
         }
     }
 
+
+    /**
+     * Reports an error which cannot be thrown to the caller: it is logged and passed on to the scheduler listeners
+     * (SchedulerListener.schedulerError), so it is seen also where SLF4J output is discarded (LDEV-7233).
+     */
+    private void reportError(String message, Throwable cause) {
+        logger.error(message, cause);
+        final SchedulerSignaler target = signaler;
+        if (target == null) {
+            return;
+        }
+        try {
+            target.notifySchedulerListenersError(message,
+                    cause instanceof SchedulerException ? (SchedulerException) cause : new SchedulerException(message, cause));
+        } catch (RuntimeException e) {
+            logger.error("Could not notify the scheduler listeners.", e);
+        }
+    }
 
     /**
      * Perform Redis operations while possessing lock

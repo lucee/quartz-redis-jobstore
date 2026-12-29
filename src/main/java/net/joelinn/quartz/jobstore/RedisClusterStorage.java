@@ -154,11 +154,8 @@ public class RedisClusterStorage extends AbstractRedisStorage<JedisClusterComman
             jedis.hmset(triggerDataMapHashKey, getStringDataMap(trigger.getJobDataMap()));
         }
 
-        if (exists) {
-            // We're overwriting a previously stored instance of this trigger, so clear any existing trigger state.
-            unsetTriggerState(triggerHashKey, jedis);
-        }
-
+        // An existing state is not cleared here: setTriggerState() below replaces it, so a rejected write leaves
+        // the trigger in its old state instead of in none (LDEV-7233).
         Boolean triggerPausedResponse = jedis.sismember(redisSchema.pausedTriggerGroupsSet(), triggerGroupSetKey);
         Boolean jobPausedResponse = jedis.sismember(redisSchema.pausedJobGroupsSet(), redisSchema.jobGroupSetKey(trigger.getJobKey()));
 
@@ -172,6 +169,9 @@ public class RedisClusterStorage extends AbstractRedisStorage<JedisClusterComman
             }
         } else if (trigger.getNextFireTime() != null) {
             setTriggerState(RedisTriggerState.WAITING, (double) trigger.getNextFireTime().getTime(), triggerHashKey, jedis);
+        } else if (exists) {
+            // no next fire time: the trigger has no state
+            unsetTriggerState(triggerHashKey, jedis);
         }
     }
 

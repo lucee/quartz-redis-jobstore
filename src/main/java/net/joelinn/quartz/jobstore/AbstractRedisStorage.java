@@ -460,7 +460,7 @@ public abstract class AbstractRedisStorage<T extends JedisCommands> {
     /**
      * Set the state of a trigger and optionally mark this scheduler as its owner (trigger lock), so that other
      * schedulers do not release the trigger while this scheduler is alive. Storages which can do this in one atomic
-     * step override it; the default is the old two step behaviour.
+     * step override it; the default adds the new state before it removes the old one.
      */
     public boolean setTriggerState(final RedisTriggerState state, final double score, final String triggerHashKey, final boolean lock, T jedis) throws JobPersistenceException {
         final boolean success = setTriggerState(state, score, triggerHashKey, jedis);
@@ -470,13 +470,25 @@ public abstract class AbstractRedisStorage<T extends JedisCommands> {
         return success;
     }
 
+    /**
+     * Moves a trigger to another state when the state sets cannot be changed atomically (Redis Cluster, keys in
+     * different slots). The trigger is added to the new state first and removed from the others afterwards: when
+     * Redis rejects the write (for example OOM at maxmemory) the trigger keeps its old state. Removing first left
+     * the trigger in no state at all, where it never fires again (LDEV-7233).
+     * @return true if the trigger is in the new state, false if no state was given
+     */
     public boolean setTriggerState(final RedisTriggerState state, final double score, final String triggerHashKey, T jedis) throws JobPersistenceException{
-        boolean success = false;
-        if(state != null){
-            unsetTriggerState(triggerHashKey, jedis);
-            success = jedis.zadd(redisSchema.triggerStateKey(state), score, triggerHashKey) == 1;
+        if(state == null){
+            return false;
         }
-        return success;
+        jedis.zadd(redisSchema.triggerStateKey(state), score, triggerHashKey);
+        for (RedisTriggerState other : RedisTriggerState.values()) {
+            if (other != state) {
+                jedis.zrem(redisSchema.triggerStateKey(other), triggerHashKey);
+            }
+        }
+        jedis.del(redisSchema.triggerLockKey(redisSchema.triggerKey(triggerHashKey)));
+        return true;
     }
 
     /**

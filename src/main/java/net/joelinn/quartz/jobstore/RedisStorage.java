@@ -223,11 +223,8 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         }
         pipe.sync();
 
-        if(exists){
-            // We're overwriting a previously stored instance of this trigger, so clear any existing trigger state.
-            unsetTriggerState(triggerHashKey, jedis);
-        }
-
+        // An existing state is not cleared here: setTriggerState() below replaces it in one atomic step, so a
+        // rejected write leaves the trigger in its old state instead of in none (LDEV-7233).
         pipe = jedis.pipelined();
         Response<Boolean> triggerPausedResponse = pipe.sismember(redisSchema.pausedTriggerGroupsSet(), triggerGroupSetKey);
         Response<Boolean> jobPausedResponse = pipe.sismember(redisSchema.pausedJobGroupsSet(), redisSchema.jobGroupSetKey(trigger.getJobKey()));
@@ -246,6 +243,10 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
             } else {
                 setTriggerState(RedisTriggerState.WAITING, (double) trigger.getNextFireTime().getTime(), triggerHashKey, jedis);
             }
+        }
+        else if(exists){
+            // no next fire time: the trigger has no state
+            unsetTriggerState(triggerHashKey, jedis);
         }
     }
 

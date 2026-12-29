@@ -1,4 +1,10 @@
 # Changelog
+### Unreleased (Lucee fork, [LDEV-7233](https://luceeserver.atlassian.net/browse/LDEV-7233))
+* A trigger keeps its old state when Redis rejects a state change (for example OOM at `maxmemory`). Before, the old state was removed first, so the trigger was left in no state (reported as `NONE`) and never fired again.
+  * Redis Cluster: the keys are in different slots and cannot be changed atomically, so the new state is added before the old one is removed.
+  * Storing an existing trigger again (for example after a misfire) no longer clears its state beforehand.
+* Errors which cannot be thrown (releasing an acquired trigger, completing a job, heartbeat) are also passed to `SchedulerListener.schedulerError()`. A failed heartbeat is logged as error instead of warning.
+
 ### 2.0.0.1 (Lucee fork)
 * Final release of 2.0.0.1-RC, same code.
 
