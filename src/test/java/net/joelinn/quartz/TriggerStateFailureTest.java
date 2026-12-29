@@ -18,12 +18,15 @@ import org.quartz.impl.triggers.CronTriggerImpl;
 import org.quartz.spi.ClassLoadHelper;
 import org.quartz.spi.OperableTrigger;
 import org.quartz.spi.SchedulerSignaler;
+import org.quartz.spi.TriggerFiredBundle;
+import org.quartz.spi.TriggerFiredResult;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.commands.JedisCommands;
 import redis.clients.jedis.exceptions.JedisDataException;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -38,6 +41,7 @@ public class TriggerStateFailureTest extends BaseTest {
 
     private boolean rejectZadd;
     private boolean fillAfterLock;
+    private boolean fillAfterFirst;
 
     private ObjectMapper mapper() {
         return new ObjectMapper()
@@ -211,7 +215,9 @@ public class TriggerStateFailureTest extends BaseTest {
         assertOnlyIn(RedisTriggerState.WAITING, key);
 
         List<OperableTrigger> acquired = acquire(storage);
-        assertRejectedWhenFull(() -> storage.triggersFired(acquired, jedis));
+        assertRejectedWhenFull(() -> {
+            throw storage.triggersFired(acquired, jedis).get(0).getException();
+        });
         assertOnlyIn(RedisTriggerState.ACQUIRED, key);
         storage.triggersFired(acquired, jedis);
         assertOnlyIn(RedisTriggerState.BLOCKED, key);
@@ -223,23 +229,26 @@ public class TriggerStateFailureTest extends BaseTest {
     }
 
     @Test
-    public void fireRejectedAtMaxMemoryIsThrownForConcurrentJob() throws Exception {
+    public void fireRejectedAtMaxMemoryIsReturnedForConcurrentJob() throws Exception {
         RedisStorage storage = new RedisStorage(schema, mapper(), mockScheduleSignaler, "s1", 2000);
         storage.storeJob(getJobDetail(), false, jedis);
         storage.storeTrigger(trigger(), false, jedis);
         List<OperableTrigger> acquired = acquire(storage);
-        assertRejectedWhenFull(() -> storage.triggersFired(acquired, jedis));
+        assertRejectedWhenFull(() -> {
+            throw storage.triggersFired(acquired, jedis).get(0).getException();
+        });
         assertOnlyIn(RedisTriggerState.ACQUIRED, schema.triggerHashKey(acquired.get(0).getKey()));
     }
 
     @Test
-    public void errorInsideTransactionIsThrown() throws Exception {
+    public void errorInsideTransactionIsReturned() throws Exception {
         RedisStorage storage = new RedisStorage(schema, mapper(), mockScheduleSignaler, "s1", 2000);
         storage.storeTrigger(trigger(), false, jedis);
         List<OperableTrigger> acquired = acquire(storage);
         // no job: the fire is a single transaction, and the ZADD inside it fails with WRONGTYPE
         jedis.set(schema.triggerStateKey(RedisTriggerState.WAITING), "broken");
-        JedisDataException e = assertThrows(JedisDataException.class, () -> storage.triggersFired(acquired, jedis));
+        Exception e = storage.triggersFired(acquired, jedis).get(0).getException();
+        assertTrue(String.valueOf(e), e instanceof JedisDataException);
         assertTrue(e.getMessage(), e.getMessage().contains("WRONGTYPE"));
     }
 
@@ -255,6 +264,20 @@ public class TriggerStateFailureTest extends BaseTest {
                         super.waitForLock(connection);
                         if (fillAfterLock) setMaxMemory("1");
                     }
+
+                    @Override
+                    protected TriggerFiredBundle fireTrigger(OperableTrigger trigger, Jedis connection) throws JobPersistenceException, ClassNotFoundException {
+                        TriggerFiredBundle bundle = super.fireTrigger(trigger, connection);
+                        if (fillAfterFirst && bundle != null) setMaxMemory("1");
+                        return bundle;
+                    }
+
+                    @Override
+                    public boolean setTriggerState(RedisTriggerState state, double score, String key, boolean lock, Jedis connection) throws JobPersistenceException {
+                        boolean added = super.setTriggerState(state, score, key, lock, connection);
+                        if (fillAfterFirst && state == RedisTriggerState.ACQUIRED) setMaxMemory("1");
+                        return added;
+                    }
                 };
             }
         };
@@ -264,6 +287,88 @@ public class TriggerStateFailureTest extends BaseTest {
         store.setInstanceId("s1");
         store.initialize(null, mockScheduleSignaler);
         return store;
+    }
+
+    private void storeTwoStatefulJobs(RedisJobStore store) throws Exception {
+        for (String name : new String[] { "a", "b" }) {
+            JobDetail job = JobBuilder.newJob(TestJobNonConcurrent.class).withIdentity(name, "testGroup").build();
+            CronTriggerImpl trigger = getCronTrigger(name, "g1", job.getKey());
+            trigger.setCalendarName(null);
+            store.storeJobAndTrigger(job, trigger);
+        }
+    }
+
+    private List<OperableTrigger> acquireAll(RedisJobStore store) throws Exception {
+        return store.acquireNextTriggers(System.currentTimeMillis() + 120_000, 10, 0);
+    }
+
+    @Test
+    public void fireRejectedInsideBatchKeepsTheEarlierTrigger() throws Exception {
+        RedisJobStore store = storeFillingAfterLock();
+        try {
+            storeTwoStatefulJobs(store);
+            List<OperableTrigger> batch = new ArrayList<>(acquireAll(store));
+            assertEquals(2, batch.size());
+            // a trigger which is skipped must not shift the results: Quartz matches them by index
+            batch.add(0, trigger());
+
+            fillAfterFirst = true;
+            List<TriggerFiredResult> results = store.triggersFired(batch);
+            fillAfterFirst = false;
+            setMaxMemory("0");
+
+            assertEquals(3, results.size());
+            assertNull(results.get(0).getTriggerFiredBundle());
+            assertNull(results.get(0).getException());
+
+            TriggerFiredBundle fired = results.get(1).getTriggerFiredBundle();
+            assertNull(results.get(1).getException());
+            assertNotNull(fired);
+            assertEquals(batch.get(1).getKey(), fired.getTrigger().getKey());
+            String first = schema.triggerHashKey(batch.get(1).getKey());
+            String second = schema.triggerHashKey(batch.get(2).getKey());
+            assertOnlyIn(RedisTriggerState.BLOCKED, first);
+
+            Exception e = results.get(2).getException();
+            assertTrue(String.valueOf(e), e instanceof RuntimeException && e.getMessage().contains("OOM"));
+            assertNull(results.get(2).getTriggerFiredBundle());
+            assertOnlyIn(RedisTriggerState.ACQUIRED, second);
+            verify(mockScheduleSignaler).notifySchedulerListenersError(
+                    eq("Could not set trigger " + batch.get(2).getKey() + " as fired."), any(SchedulerException.class));
+
+            // what Quartz does next
+            store.releaseAcquiredTrigger(batch.get(2));
+            store.triggeredJobComplete(fired.getTrigger(), fired.getJobDetail(), Trigger.CompletedExecutionInstruction.NOOP);
+            assertOnlyIn(RedisTriggerState.WAITING, first);
+            assertOnlyIn(RedisTriggerState.WAITING, second);
+            assertEquals(0, jedis.scard(schema.blockedJobsSet()).longValue());
+            assertFalse(jedis.exists(schema.jobBlockedKey(fired.getJobDetail().getKey())));
+        } finally {
+            fillAfterFirst = false;
+            setMaxMemory("0");
+            store.shutdown();
+        }
+    }
+
+    @Test
+    public void acquireRejectedInsideBatchKeepsTheEarlierTrigger() throws Exception {
+        RedisJobStore store = storeFillingAfterLock();
+        try {
+            storeTwoStatefulJobs(store);
+            fillAfterFirst = true;
+            List<OperableTrigger> acquired = acquireAll(store);
+            fillAfterFirst = false;
+            setMaxMemory("0");
+
+            assertEquals(1, acquired.size());
+            assertEquals(1, jedis.zcard(schema.triggerStateKey(RedisTriggerState.ACQUIRED)).longValue());
+            assertOnlyIn(RedisTriggerState.ACQUIRED, schema.triggerHashKey(acquired.get(0).getKey()));
+            verify(mockScheduleSignaler).notifySchedulerListenersError(eq("Could not acquire further triggers."), any(SchedulerException.class));
+        } finally {
+            fillAfterFirst = false;
+            setMaxMemory("0");
+            store.shutdown();
+        }
     }
 
     @Test

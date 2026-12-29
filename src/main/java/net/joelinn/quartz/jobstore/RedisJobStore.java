@@ -1,5 +1,7 @@
 package net.joelinn.quartz.jobstore;
 
+import java.util.function.BiConsumer;
+
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import net.joelinn.quartz.jobstore.jedis.JedisClusterCommandsWrapper;
@@ -1172,7 +1174,7 @@ public class RedisJobStore implements JobStore {
      */
     @Override
     public List<OperableTrigger> acquireNextTriggers(final long noLaterThan, final int maxCount, final long timeWindow) throws JobPersistenceException {
-        return doWithLock(new LockCallback<List<OperableTrigger>>() {
+        return doBatchWithLock(new LockCallback<List<OperableTrigger>>() {
             @Override
             public List<OperableTrigger> doWithLock(JedisCommands jedis) throws JobPersistenceException {
                 try {
@@ -1219,7 +1221,7 @@ public class RedisJobStore implements JobStore {
      */
     @Override
     public List<TriggerFiredResult> triggersFired(final List<OperableTrigger> triggers) throws JobPersistenceException {
-        return doWithLock(new LockCallback<List<TriggerFiredResult>>() {
+        return doBatchWithLock(new LockCallback<List<TriggerFiredResult>>() {
             @Override
             public List<TriggerFiredResult> doWithLock(JedisCommands jedis) throws JobPersistenceException {
                 try {
@@ -1262,6 +1264,22 @@ public class RedisJobStore implements JobStore {
         }
     }
 
+
+    /**
+     * Like doWithLock, and reports the errors which the storage collected for single triggers of a batch
+     * after the lock was released, so that a listener may use the scheduler. (LDEV-7233)
+     */
+    private <T> T doBatchWithLock(final LockCallback<T> callback, String errorMessage) throws JobPersistenceException {
+        final List<Runnable> reports = new ArrayList<>();
+        try {
+            return doWithLock(jedis -> {
+                storage.setErrorReporter((BiConsumer<String, Throwable>) (message, cause) -> reports.add(() -> reportError(message, cause)));
+                return callback.doWithLock(jedis);
+            }, errorMessage);
+        } finally {
+            reports.forEach(Runnable::run);
+        }
+    }
 
     /**
      * Reports an error which cannot be thrown to the caller: it is logged and passed on to the scheduler listeners

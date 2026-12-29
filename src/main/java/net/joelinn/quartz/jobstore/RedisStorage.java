@@ -10,7 +10,6 @@ import org.quartz.impl.matchers.StringMatcher;
 import org.quartz.spi.OperableTrigger;
 import org.quartz.spi.SchedulerSignaler;
 import org.quartz.spi.TriggerFiredBundle;
-import org.quartz.spi.TriggerFiredResult;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import redis.clients.jedis.Jedis;
@@ -840,129 +839,114 @@ public class RedisStorage extends AbstractRedisStorage<Jedis> {
         return resumedJobGroups;
     }
 
-    /**
-     * Inform the <code>JobStore</code> that the scheduler is now firing the
-     * given <code>Trigger</code> (executing its associated <code>Job</code>),
-     * that it had previously acquired (reserved).
-     * @param triggers a list of triggers
-     * @param jedis a thread-safe Redis connection
-     * @return may return null if all the triggers or their calendars no longer exist, or
-     * if the trigger was not successfully put into the 'executing'
-     * state.  Preference is to return an empty list if none of the triggers
-     * could be fired.
-     */
     @Override
-    public List<TriggerFiredResult> triggersFired(List<OperableTrigger> triggers, Jedis jedis) throws JobPersistenceException, ClassNotFoundException {
-        List<TriggerFiredResult> results = new ArrayList<>();
-        for (OperableTrigger trigger : triggers) {
-            final String triggerHashKey = redisSchema.triggerHashKey(trigger.getKey());
-            final JobKey jobKey = trigger.getJobKey();
-            final String jobHashKey = redisSchema.jobHashKey(jobKey);
-            logger.debug(String.format("Trigger %s fired.", triggerHashKey));
-            // everything which is read, in one request: the trigger, its job and the triggers of the job
-            Pipeline pipe = jedis.pipelined();
-            Response<Boolean> triggerExistsResponse = pipe.exists(triggerHashKey);
-            Response<Double> triggerAcquiredResponse = pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.ACQUIRED), triggerHashKey);
-            Response<Map<String, String>> jobResponse = pipe.hgetAll(jobHashKey);
-            Response<Map<String, String>> jobDataResponse = pipe.hgetAll(redisSchema.jobDataMapHashKey(jobKey));
-            Response<Set<String>> jobTriggersResponse = pipe.smembers(redisSchema.jobTriggersSetKey(jobKey));
-            syncChecked(pipe);
-            if(!triggerExistsResponse.get() || triggerAcquiredResponse.get() == null){
-                // the trigger does not exist or the trigger is not acquired
-                if(!triggerExistsResponse.get()){
-                    logger.debug(String.format("Trigger %s does not exist.", triggerHashKey));
-                }
-                else{
-                    logger.debug(String.format("Trigger %s was not acquired.", triggerHashKey));
-                }
-                continue;
+    protected TriggerFiredBundle fireTrigger(OperableTrigger trigger, Jedis jedis) throws JobPersistenceException, ClassNotFoundException {
+        final String triggerHashKey = redisSchema.triggerHashKey(trigger.getKey());
+        final JobKey jobKey = trigger.getJobKey();
+        final String jobHashKey = redisSchema.jobHashKey(jobKey);
+        logger.debug(String.format("Trigger %s fired.", triggerHashKey));
+        // everything which is read, in one request: the trigger, its job and the triggers of the job
+        Pipeline pipe = jedis.pipelined();
+        Response<Boolean> triggerExistsResponse = pipe.exists(triggerHashKey);
+        Response<Double> triggerAcquiredResponse = pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.ACQUIRED), triggerHashKey);
+        Response<Map<String, String>> jobResponse = pipe.hgetAll(jobHashKey);
+        Response<Map<String, String>> jobDataResponse = pipe.hgetAll(redisSchema.jobDataMapHashKey(jobKey));
+        Response<Set<String>> jobTriggersResponse = pipe.smembers(redisSchema.jobTriggersSetKey(jobKey));
+        syncChecked(pipe);
+        if(!triggerExistsResponse.get() || triggerAcquiredResponse.get() == null){
+            // the trigger does not exist or the trigger is not acquired
+            if(!triggerExistsResponse.get()){
+                logger.debug(String.format("Trigger %s does not exist.", triggerHashKey));
             }
-            Calendar calendar = null;
-            final String calendarName = trigger.getCalendarName();
-            if(calendarName != null){
-                calendar = retrieveCalendar(calendarName, jedis);
-                if(calendar == null){
-                    continue;
-                }
+            else{
+                logger.debug(String.format("Trigger %s was not acquired.", triggerHashKey));
             }
-
-            final Date previousFireTime = trigger.getPreviousFireTime();
-            trigger.triggered(calendar);
-
-            final Date nextFireDate = trigger.getNextFireTime();
-            final long nextFireTime = nextFireDate != null ? nextFireDate.getTime() : 0;
-            final Map<String, String> fireTimes = new HashMap<>(4);
-            // no next fire is stored as an empty string, the same way a one-shot is stored after it has fired
-            fireTimes.put(TRIGGER_NEXT_FIRE_TIME, nextFireDate != null ? Long.toString(nextFireTime) : "");
-            fireTimes.put(TRIGGER_PREVIOUS_FIRE_TIME, Long.toString(System.currentTimeMillis()));
-            if (trigger instanceof SimpleTrigger) {
-                fireTimes.put(TRIGGER_TIMES_TRIGGERED, Integer.toString(((SimpleTrigger) trigger).getTimesTriggered()));
-            }
-
-            final Map<String, String> jobMap = jobResponse.get();
-            final JobDetail job = jobMap == null || jobMap.isEmpty() ? null : buildJob(jobKey, jobMap, jobDataResponse.get());
-            if (job == null) {
-                // the job is gone: release the trigger, it cannot fire
-                logger.debug(String.format("Job %s of trigger %s does not exist.", jobHashKey, triggerHashKey));
-                pipe = jedis.pipelined();
-                queueTriggerState(pipe, nextFireDate != null ? RedisTriggerState.WAITING : null, nextFireTime, triggerHashKey, false, fireTimes);
-                syncChecked(pipe);
-                continue;
-            }
-            final TriggerFiredBundle triggerFiredBundle = new TriggerFiredBundle(job, trigger, calendar, false, new Date(), previousFireTime, previousFireTime, nextFireDate);
-
-            if (!isJobConcurrentExecutionDisallowed(job.getJobClass())) {
-                // next fire time, previous fire time and the state WAITING (or no state if there is no next fire time) in one step
-                pipe = jedis.pipelined();
-                queueTriggerState(pipe, nextFireDate != null ? RedisTriggerState.WAITING : null, nextFireTime, triggerHashKey, false, fireTimes);
-                syncChecked(pipe);
-            }
-            else {
-                // a job for which concurrent execution is disallowed: its triggers are blocked while it runs
-                if (logger.isTraceEnabled()) {
-                    logger.trace("Firing trigger " + trigger.getKey() + " for job " + job.getKey() + " for which concurrent execution is disallowed. Adding job to blocked jobs set.");
-                }
-                // the state of the other triggers of the job, in one request
-                final Map<String, Response<Double>> waiting = new LinkedHashMap<>();
-                final Map<String, Response<Double>> paused = new HashMap<>();
-                pipe = jedis.pipelined();
-                for (String siblingHashKey : jobTriggersResponse.get()) {
-                    if (!siblingHashKey.equals(triggerHashKey)) {
-                        waiting.put(siblingHashKey, pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.WAITING), siblingHashKey));
-                        paused.put(siblingHashKey, pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED), siblingHashKey));
-                    }
-                }
-                syncChecked(pipe);
-
-                // and all changes in one request. The fired trigger goes from ACQUIRED straight to BLOCKED (before: via WAITING,
-                // where another scheduler could acquire it before it was blocked). A trigger with no further fire is
-                // taken out of ACQUIRED entirely: leaving it there, with the old next fire time, is what made orphan
-                // recovery run a stateful one-shot again.
-                pipe = jedis.pipelined();
-                if (nextFireDate != null) {
-                    queueTriggerState(pipe, RedisTriggerState.BLOCKED, nextFireTime, triggerHashKey, true, fireTimes);
-                } else {
-                    queueTriggerState(pipe, null, 0, triggerHashKey, false, fireTimes);
-                }
-                for (Map.Entry<String, Response<Double>> sibling : waiting.entrySet()) {
-                    final Double waitingScore = sibling.getValue().get();
-                    if (waitingScore != null) {
-                        queueTriggerState(pipe, RedisTriggerState.BLOCKED, waitingScore, sibling.getKey(), true, null);
-                    } else {
-                        final Double pausedScore = paused.get(sibling.getKey()).get();
-                        if (pausedScore != null) {
-                            queueTriggerState(pipe, RedisTriggerState.PAUSED_BLOCKED, pausedScore, sibling.getKey(), true, null);
-                        }
-                    }
-                }
-                pipe.set(redisSchema.jobBlockedKey(job.getKey()), schedulerInstanceId);
-                pipe.sadd(redisSchema.blockedJobsSet(), jobHashKey);
-                syncChecked(pipe);
-            }
-
-            results.add(new TriggerFiredResult(triggerFiredBundle));
+            return null;
         }
-        return results;
+        Calendar calendar = null;
+        final String calendarName = trigger.getCalendarName();
+        if(calendarName != null){
+            calendar = retrieveCalendar(calendarName, jedis);
+            if(calendar == null){
+                return null;
+            }
+        }
+
+        final Date previousFireTime = trigger.getPreviousFireTime();
+        trigger.triggered(calendar);
+
+        final Date nextFireDate = trigger.getNextFireTime();
+        final long nextFireTime = nextFireDate != null ? nextFireDate.getTime() : 0;
+        final Map<String, String> fireTimes = new HashMap<>(4);
+        // no next fire is stored as an empty string, the same way a one-shot is stored after it has fired
+        fireTimes.put(TRIGGER_NEXT_FIRE_TIME, nextFireDate != null ? Long.toString(nextFireTime) : "");
+        fireTimes.put(TRIGGER_PREVIOUS_FIRE_TIME, Long.toString(System.currentTimeMillis()));
+        if (trigger instanceof SimpleTrigger) {
+            fireTimes.put(TRIGGER_TIMES_TRIGGERED, Integer.toString(((SimpleTrigger) trigger).getTimesTriggered()));
+        }
+
+        final Map<String, String> jobMap = jobResponse.get();
+        final JobDetail job = jobMap == null || jobMap.isEmpty() ? null : buildJob(jobKey, jobMap, jobDataResponse.get());
+        if (job == null) {
+            // the job is gone: release the trigger, it cannot fire
+            logger.debug(String.format("Job %s of trigger %s does not exist.", jobHashKey, triggerHashKey));
+            pipe = jedis.pipelined();
+            queueTriggerState(pipe, nextFireDate != null ? RedisTriggerState.WAITING : null, nextFireTime, triggerHashKey, false, fireTimes);
+            syncChecked(pipe);
+            return null;
+        }
+        final TriggerFiredBundle triggerFiredBundle = new TriggerFiredBundle(job, trigger, calendar, false, new Date(), previousFireTime, previousFireTime, nextFireDate);
+
+        if (!isJobConcurrentExecutionDisallowed(job.getJobClass())) {
+            // next fire time, previous fire time and the state WAITING (or no state if there is no next fire time) in one step
+            pipe = jedis.pipelined();
+            queueTriggerState(pipe, nextFireDate != null ? RedisTriggerState.WAITING : null, nextFireTime, triggerHashKey, false, fireTimes);
+            syncChecked(pipe);
+        }
+        else {
+            // a job for which concurrent execution is disallowed: its triggers are blocked while it runs
+            if (logger.isTraceEnabled()) {
+                logger.trace("Firing trigger " + trigger.getKey() + " for job " + job.getKey() + " for which concurrent execution is disallowed. Adding job to blocked jobs set.");
+            }
+            // the state of the other triggers of the job, in one request
+            final Map<String, Response<Double>> waiting = new LinkedHashMap<>();
+            final Map<String, Response<Double>> paused = new HashMap<>();
+            pipe = jedis.pipelined();
+            for (String siblingHashKey : jobTriggersResponse.get()) {
+                if (!siblingHashKey.equals(triggerHashKey)) {
+                    waiting.put(siblingHashKey, pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.WAITING), siblingHashKey));
+                    paused.put(siblingHashKey, pipe.zscore(redisSchema.triggerStateKey(RedisTriggerState.PAUSED), siblingHashKey));
+                }
+            }
+            syncChecked(pipe);
+
+            // and all changes in one request. The fired trigger goes from ACQUIRED straight to BLOCKED (before: via WAITING,
+            // where another scheduler could acquire it before it was blocked). A trigger with no further fire is
+            // taken out of ACQUIRED entirely: leaving it there, with the old next fire time, is what made orphan
+            // recovery run a stateful one-shot again.
+            pipe = jedis.pipelined();
+            if (nextFireDate != null) {
+                queueTriggerState(pipe, RedisTriggerState.BLOCKED, nextFireTime, triggerHashKey, true, fireTimes);
+            } else {
+                queueTriggerState(pipe, null, 0, triggerHashKey, false, fireTimes);
+            }
+            for (Map.Entry<String, Response<Double>> sibling : waiting.entrySet()) {
+                final Double waitingScore = sibling.getValue().get();
+                if (waitingScore != null) {
+                    queueTriggerState(pipe, RedisTriggerState.BLOCKED, waitingScore, sibling.getKey(), true, null);
+                } else {
+                    final Double pausedScore = paused.get(sibling.getKey()).get();
+                    if (pausedScore != null) {
+                        queueTriggerState(pipe, RedisTriggerState.PAUSED_BLOCKED, pausedScore, sibling.getKey(), true, null);
+                    }
+                }
+            }
+            pipe.set(redisSchema.jobBlockedKey(job.getKey()), schedulerInstanceId);
+            pipe.sadd(redisSchema.blockedJobsSet(), jobHashKey);
+            syncChecked(pipe);
+        }
+
+        return triggerFiredBundle;
     }
 
     /**

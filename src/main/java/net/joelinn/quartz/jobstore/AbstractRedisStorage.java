@@ -7,6 +7,7 @@ import org.quartz.impl.JobDetailImpl;
 import org.quartz.impl.matchers.GroupMatcher;
 import org.quartz.spi.OperableTrigger;
 import org.quartz.spi.SchedulerSignaler;
+import org.quartz.spi.TriggerFiredBundle;
 import org.quartz.spi.TriggerFiredResult;
 import org.quartz.utils.ClassUtils;
 import org.slf4j.Logger;
@@ -17,6 +18,7 @@ import redis.clients.jedis.params.SetParams;
 
 import java.io.IOException;
 import java.util.*;
+import java.util.function.BiConsumer;
 
 /**
  * Joe Linn
@@ -85,6 +87,14 @@ public abstract class AbstractRedisStorage<T extends JedisCommands> {
         this.redisSchema = redisSchema;
         this.mapper = mapper;
         this.lockTimeout = lockTimeout;
+    }
+
+    /** Receives errors that are not thrown to the caller. RedisJobStore replaces it with its own reporting. */
+    private BiConsumer<String, Throwable> errorReporter = (message, cause) -> logger.error(message, cause);
+
+    public AbstractRedisStorage setErrorReporter(BiConsumer<String, Throwable> errorReporter) {
+        this.errorReporter = errorReporter;
+        return this;
     }
 
     public AbstractRedisStorage setMisfireThreshold(int misfireThreshold) {
@@ -1039,53 +1049,62 @@ public abstract class AbstractRedisStorage<T extends JedisCommands> {
         }
         List<OperableTrigger> acquiredTriggers = new ArrayList<>();
         boolean retry;
-        do{
-            retry = false;
-            Set<String> acquiredJobHashKeysForNoConcurrentExec = new HashSet<>();
-            if (logger.isTraceEnabled()) {
-                logger.trace("Current time is {}. Attempting to acquire triggers firing no later than {}", System.currentTimeMillis(), (noLaterThan + timeWindow));
-            }
-            for (Tuple triggerTuple : jedis.zrangeByScoreWithScores(redisSchema.triggerStateKey(RedisTriggerState.WAITING), 0, (double) (noLaterThan + timeWindow), 0, maxCount)) {
-                OperableTrigger trigger = retrieveTrigger(redisSchema.triggerKey(triggerTuple.getElement()), jedis);
-                if(applyMisfire(trigger, jedis)){
-                    if (logger.isDebugEnabled()) {
-                        logger.debug("misfired trigger: " + triggerTuple.getElement());
-                    }
-                    retry = true;
-                    break;
+        try {
+            do{
+                retry = false;
+                Set<String> acquiredJobHashKeysForNoConcurrentExec = new HashSet<>();
+                if (logger.isTraceEnabled()) {
+                    logger.trace("Current time is {}. Attempting to acquire triggers firing no later than {}", System.currentTimeMillis(), (noLaterThan + timeWindow));
                 }
-                if(trigger.getNextFireTime() == null){
-                    // Trigger has no next fire time. Unset its WAITING state.
-                    unsetTriggerState(triggerTuple.getElement(), jedis);
-                    continue;
-                }
-                final String jobHashKey = redisSchema.jobHashKey(trigger.getJobKey());
-                JobDetail job = retrieveJob(trigger.getJobKey(), jedis);
-                if(job != null && isJobConcurrentExecutionDisallowed(job.getJobClass())){
-                    if (logger.isTraceEnabled()) {
-                        logger.trace("Attempting to acquire job " + job.getKey() + " with concurrent execution disallowed.");
-                    }
-                    if (acquiredJobHashKeysForNoConcurrentExec.contains(jobHashKey)) {
-                        // a trigger is already acquired for this job
-                        if (logger.isTraceEnabled()) {
-                            logger.trace("Job " + job.getKey() + " with concurrent execution disallowed already acquired.");
+                for (Tuple triggerTuple : jedis.zrangeByScoreWithScores(redisSchema.triggerStateKey(RedisTriggerState.WAITING), 0, (double) (noLaterThan + timeWindow), 0, maxCount)) {
+                    OperableTrigger trigger = retrieveTrigger(redisSchema.triggerKey(triggerTuple.getElement()), jedis);
+                    if(applyMisfire(trigger, jedis)){
+                        if (logger.isDebugEnabled()) {
+                            logger.debug("misfired trigger: " + triggerTuple.getElement());
                         }
+                        retry = true;
+                        break;
+                    }
+                    if(trigger.getNextFireTime() == null){
+                        // Trigger has no next fire time. Unset its WAITING state.
+                        unsetTriggerState(triggerTuple.getElement(), jedis);
                         continue;
-                    } else {
-                        if (logger.isTraceEnabled()) {
-                            logger.trace("Job " + job.getKey() + " with concurrent execution disallowed not yet acquired. Acquiring.");
-                        }
-                        acquiredJobHashKeysForNoConcurrentExec.add(jobHashKey);
                     }
+                    final String jobHashKey = redisSchema.jobHashKey(trigger.getJobKey());
+                    JobDetail job = retrieveJob(trigger.getJobKey(), jedis);
+                    if(job != null && isJobConcurrentExecutionDisallowed(job.getJobClass())){
+                        if (logger.isTraceEnabled()) {
+                            logger.trace("Attempting to acquire job " + job.getKey() + " with concurrent execution disallowed.");
+                        }
+                        if (acquiredJobHashKeysForNoConcurrentExec.contains(jobHashKey)) {
+                            // a trigger is already acquired for this job
+                            if (logger.isTraceEnabled()) {
+                                logger.trace("Job " + job.getKey() + " with concurrent execution disallowed already acquired.");
+                            }
+                            continue;
+                        } else {
+                            if (logger.isTraceEnabled()) {
+                                logger.trace("Job " + job.getKey() + " with concurrent execution disallowed not yet acquired. Acquiring.");
+                            }
+                            acquiredJobHashKeysForNoConcurrentExec.add(jobHashKey);
+                        }
+                    }
+                    // acquire the trigger
+                    // every acquired trigger is marked with its owner, so that other schedulers can tell a trigger of a live scheduler
+                    // from an orphaned one (before, only triggers of jobs without concurrent execution were marked)
+                    setTriggerState(RedisTriggerState.ACQUIRED, triggerTuple.getScore(), triggerTuple.getElement(), true, jedis);
+                    acquiredTriggers.add(trigger);
+                    logger.debug(String.format("Trigger %s acquired", triggerTuple.getElement()));
                 }
-                // acquire the trigger
-                // every acquired trigger is marked with its owner, so that other schedulers can tell a trigger of a live scheduler
-                // from an orphaned one (before, only triggers of jobs without concurrent execution were marked)
-                setTriggerState(RedisTriggerState.ACQUIRED, triggerTuple.getScore(), triggerTuple.getElement(), true, jedis);
-                acquiredTriggers.add(trigger);
-                logger.debug(String.format("Trigger %s acquired", triggerTuple.getElement()));
+            }while (retry);
+        } catch (RuntimeException | JobPersistenceException | ClassNotFoundException e) {
+            // The triggers acquired so far are marked as owned by this scheduler and orphan recovery leaves them
+            // alone while it lives, so hand them out instead of dropping them. (LDEV-7233)
+            if (acquiredTriggers.isEmpty()) {
+                throw e;
             }
-        }while (retry);
+            errorReporter.accept("Could not acquire further triggers.", e);
+        }
         return acquiredTriggers;
     }
 
@@ -1117,9 +1136,35 @@ public abstract class AbstractRedisStorage<T extends JedisCommands> {
      * @return may return null if all the triggers or their calendars no longer exist, or
      * if the trigger was not successfully put into the 'executing'
      * state.  Preference is to return an empty list if none of the triggers
-     * could be fired.
+     * could be fired. If a trigger failed, there is one result per trigger at the same index, with the exception
+     * for the failed trigger and no bundle for a skipped one.
      */
-    public abstract List<TriggerFiredResult> triggersFired(List<OperableTrigger> triggers, T jedis) throws JobPersistenceException, ClassNotFoundException;
+    public List<TriggerFiredResult> triggersFired(List<OperableTrigger> triggers, T jedis) throws JobPersistenceException, ClassNotFoundException {
+        final List<TriggerFiredResult> aligned = new ArrayList<>(triggers.size());
+        boolean failed = false;
+        for (OperableTrigger trigger : triggers) {
+            try {
+                aligned.add(new TriggerFiredResult(fireTrigger(trigger, jedis)));
+            } catch (RuntimeException | JobPersistenceException | ClassNotFoundException e) {
+                // Throwing here would drop the triggers of this batch that already fired: their jobs would never run
+                // and a job without concurrent execution would stay blocked. With an error result Quartz releases
+                // only this trigger and runs the others. (LDEV-7233)
+                failed = true;
+                aligned.add(new TriggerFiredResult(e));
+                errorReporter.accept("Could not set trigger " + trigger.getKey() + " as fired.", e);
+            }
+        }
+        // Quartz matches results to triggers by index, so keep the gaps when a trigger failed
+        if (!failed) {
+            aligned.removeIf(result -> result.getTriggerFiredBundle() == null);
+        }
+        return aligned;
+    }
+
+    /**
+     * @return the bundle of the fired trigger, or null if the trigger cannot be fired
+     */
+    protected abstract TriggerFiredBundle fireTrigger(OperableTrigger trigger, T jedis) throws JobPersistenceException, ClassNotFoundException;
 
     protected boolean isPersistJobDataAfterExecution(Class<? extends Job> jobClass){
         return ClassUtils.isAnnotationPresent(jobClass, PersistJobDataAfterExecution.class);
