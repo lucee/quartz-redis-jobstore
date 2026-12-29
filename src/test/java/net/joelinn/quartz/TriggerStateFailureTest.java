@@ -27,6 +27,7 @@ import redis.clients.jedis.exceptions.JedisDataException;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
 
 import static org.junit.Assert.*;
@@ -367,6 +368,83 @@ public class TriggerStateFailureTest extends BaseTest {
         } finally {
             fillAfterFirst = false;
             setMaxMemory("0");
+            store.shutdown();
+        }
+    }
+
+    private RedisJobStore store;
+
+    /** Fires the acquired trigger while Redis is over maxmemory, then releases it the way Quartz does. */
+    private void rejectFireAndRelease(List<OperableTrigger> acquired) throws Exception {
+        Date next = acquired.get(0).getNextFireTime();
+        String key = schema.triggerHashKey(acquired.get(0).getKey());
+        fillAfterLock = true;
+        try {
+            Exception e = store.triggersFired(acquired).get(0).getException();
+            assertTrue(String.valueOf(e), e != null && e.getMessage().contains("OOM"));
+        } finally {
+            fillAfterLock = false;
+            setMaxMemory("0");
+        }
+        assertOnlyIn(RedisTriggerState.ACQUIRED, key);
+
+        store.releaseAcquiredTrigger(acquired.get(0));
+        assertOnlyIn(RedisTriggerState.WAITING, key);
+        assertEquals(next.getTime(), jedis.zscore(schema.triggerStateKey(RedisTriggerState.WAITING), key).longValue());
+        assertEquals(next, acquired.get(0).getNextFireTime());
+    }
+
+    @Test
+    public void rejectedOneShotIsReleasedAndFiresLater() throws Exception {
+        store = storeFillingAfterLock();
+        try {
+            JobDetail job = getJobDetail();
+            OperableTrigger trigger = (OperableTrigger) TriggerBuilder.newTrigger().withIdentity("once", "g1").forJob(job.getKey())
+                    .usingJobData("k", "v").startAt(new Date(System.currentTimeMillis() + 30_000)).build();
+            trigger.computeFirstFireTime(null);
+            store.storeJobAndTrigger(job, trigger);
+            String key = schema.triggerHashKey(trigger.getKey());
+
+            List<OperableTrigger> acquired = acquireAll(store);
+            assertEquals(1, acquired.size());
+            rejectFireAndRelease(acquired);
+            assertEquals(0, ((SimpleTrigger) acquired.get(0)).getTimesTriggered());
+
+            acquired = acquireAll(store);
+            assertEquals(1, acquired.size());
+            TriggerFiredBundle fired = store.triggersFired(acquired).get(0).getTriggerFiredBundle();
+            assertNotNull(fired);
+            assertNull(fired.getTrigger().getNextFireTime());
+            assertEquals(1, ((SimpleTrigger) fired.getTrigger()).getTimesTriggered());
+            assertEquals(acquired.get(0).getFireInstanceId(), fired.getTrigger().getFireInstanceId());
+            assertEquals("v", fired.getTrigger().getJobDataMap().getString("k"));
+            assertOnlyIn(null, key);
+
+            store.triggeredJobComplete(fired.getTrigger(), fired.getJobDetail(), Trigger.CompletedExecutionInstruction.DELETE_TRIGGER);
+            assertNull(store.retrieveTrigger(trigger.getKey()));
+        } finally {
+            store.shutdown();
+        }
+    }
+
+    @Test
+    public void rejectedRecurringTriggerKeepsItsNextFireTime() throws Exception {
+        store = storeFillingAfterLock();
+        try {
+            store.storeJobAndTrigger(getJobDetail(), trigger());
+            List<OperableTrigger> acquired = acquireAll(store);
+            assertEquals(1, acquired.size());
+            Date next = acquired.get(0).getNextFireTime();
+            rejectFireAndRelease(acquired);
+
+            acquired = acquireAll(store);
+            assertEquals(1, acquired.size());
+            OperableTrigger fired = store.triggersFired(acquired).get(0).getTriggerFiredBundle().getTrigger();
+            assertEquals(next, fired.getPreviousFireTime());
+            assertTrue(fired.getNextFireTime().after(next));
+            assertEquals(fired.getNextFireTime().getTime(),
+                    jedis.zscore(schema.triggerStateKey(RedisTriggerState.WAITING), schema.triggerHashKey(fired.getKey())).longValue());
+        } finally {
             store.shutdown();
         }
     }

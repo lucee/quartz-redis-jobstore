@@ -1144,7 +1144,9 @@ public abstract class AbstractRedisStorage<T extends JedisCommands> {
         boolean failed = false;
         for (OperableTrigger trigger : triggers) {
             try {
-                aligned.add(new TriggerFiredResult(fireTrigger(trigger, jedis)));
+                // Fire a copy. If firing fails, Quartz releases the original, which must keep its next fire time:
+                // a one-shot would otherwise have none left and lose its state. (LDEV-7233)
+                aligned.add(new TriggerFiredResult(fireTrigger((OperableTrigger) trigger.clone(), jedis)));
             } catch (RuntimeException | JobPersistenceException | ClassNotFoundException e) {
                 // Throwing here would drop the triggers of this batch that already fired: their jobs would never run
                 // and a job without concurrent execution would stay blocked. With an error result Quartz releases

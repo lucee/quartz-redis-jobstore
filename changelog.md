@@ -6,6 +6,7 @@
 * Errors which cannot be thrown (releasing an acquired trigger, completing a job, heartbeat) are also passed to `SchedulerListener.schedulerError()`. A failed heartbeat is logged as error instead of warning.
 * Single node: a write rejected inside a pipeline or transaction now fails the operation. Before, `storeJob`, `storeTrigger`, `triggersFired`, `triggeredJobComplete` and others returned as if it had succeeded.
 * A failure for one trigger of a batch no longer drops the others. `triggersFired` returns an error result for that trigger only, so the jobs already fired still run and do not stay blocked. `acquireNextTriggers` returns the triggers it acquired before the failure. Both report the error to the scheduler listeners.
+* `triggersFired` fires a copy of the trigger. When firing fails, the trigger is released with its original next fire time, so a one-shot is not lost and a recurring trigger is retried right away.
 
 ### 2.0.0.1 (Lucee fork)
 * Final release of 2.0.0.1-RC, same code.
